@@ -1,0 +1,325 @@
+import logging
+import random
+import time
+import json
+import os
+import re
+import unicodedata
+from telegram import Update
+from telegram.ext import ApplicationBuilder, CommandHandler, MessageHandler, ContextTypes, filters, ChatMemberHandler
+from datetime import datetime
+import pytz
+import threading
+
+# تشغيل Flask للبقاء على قيد الحياة في Replit
+from keep_alive import keep_alive
+
+# إضافة Flask
+from flask import Flask
+from threading import Thread
+
+logging.basicConfig(
+    level=logging.INFO,
+    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
+    handlers=[
+        logging.FileHandler("bot.log"),
+        logging.StreamHandler()
+    ]
+)
+
+TOKEN = '7962528661:AAEx3wu9_imLq20TR-OgBlrizv4aefNB5So'
+DEVELOPER_ID = 7456537403
+DEVELOPER_USERNAME = "@uusare"
+DATA_FILE = "bot_data.json"
+
+players_scores = {}
+enabled_chats = set()
+notified_groups = set()
+banned_users = set()
+private_enabled_users = set()
+admins = set()
+used_words = set()
+current_challenge = {}
+
+WORDS = [
+    "قطة", "هاتف", "كرسي", "شباك", "نجم", "شجرة", "طيارة", "قمر", "مفتاح", "حاسبة",
+    "سيارة", "مطبخ", "مطر", "حديقة", "مروحة", "لوحة", "ساعة", "جدار", "طاولة", "كوكب",
+    "مدرسة", "جزيرة", "جبل", "نهر", "جريدة", "خريطة", "كأس", "كتاب", "قلم", "كهرباء",
+    "سماعة", "باب", "نافذة", "شاشة", "لوحة مفاتيح", "فأرة", "شنطة", "دراجة", "مرآة", "سقف",
+    "نظارة", "شاحن", "كمبيوتر", "كرت", "بطارية", "وسادة", "بطانية", "خزانة", "مكواة", "ثلاجة"
+]
+
+last_saved_data = {}
+def periodic_save(interval=10):
+    def save_loop():
+        while True:
+            try:
+                data = {
+                    "enabled_chats": list(enabled_chats),
+                    "banned_users": list(banned_users),
+                    "private_enabled_users": list(private_enabled_users),
+                    "players_scores": players_scores,
+                    "admins": list(admins),
+                    "WORDS": WORDS,
+                    "last_updated": datetime.now(pytz.UTC).isoformat()
+                }
+                global last_saved_data
+                if data != last_saved_data:
+                    with open(DATA_FILE, "w", encoding="utf-8") as f:
+                        json.dump(data, f, ensure_ascii=False, indent=2)
+                    last_saved_data = data
+            except Exception as e:
+                logging.error(f"Error saving data: {e}")
+            time.sleep(interval)
+    thread = threading.Thread(target=save_loop, daemon=True)
+    thread.start()
+
+def save_data():
+    pass
+
+def load_data():
+    try:
+        if os.path.exists(DATA_FILE):
+            with open(DATA_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+                enabled_chats.update(data.get("enabled_chats", []))
+                banned_users.update(data.get("banned_users", []))
+                private_enabled_users.update(data.get("private_enabled_users", []))
+                players_scores.update({int(k): v for k, v in data.get("players_scores", {}).items()})
+                admins.update(data.get("admins", []))
+                WORDS.extend([w for w in data.get("WORDS", []) if w not in WORDS])
+    except Exception as e:
+        logging.error(f"Error loading data: {e}")
+
+def init_challenge(chat_id):
+    current_challenge[chat_id] = {
+        'active': False,
+        'type': None,
+        'value': None,
+        'start_time': None,
+        'answered': False,
+    }
+
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user = update.effective_user
+    await update.message.reply_text(
+        f"⛔ البوت لا يعمل تلقائيًا.\nراسل المطور لتفعيله: {DEVELOPER_USERNAME}\n🆔 معرفك: {user.id}"
+    )
+
+def normalize_text(text):
+    text = re.sub(r"[^\wء-ي]", "", text)
+    text = unicodedata.normalize("NFKD", text)
+    text = "".join(c for c in text if not unicodedata.combining(c))
+    return text.lower()
+
+async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    global WORDS
+    chat = update.effective_chat
+    chat_id = chat.id
+    user = update.effective_user
+    user_id = user.id
+    text = update.message.text.strip()
+    is_admin = user_id == DEVELOPER_ID or user_id in admins
+
+    if user_id in banned_users and user_id != DEVELOPER_ID:
+        await update.message.reply_text("🚫 لقد تم منعك من استخدام هذا البوت.\nراسل المطور إذا كنت تعتقد أن هذا خطأ.")
+        return
+
+    if chat.type == "private":
+        if user_id != DEVELOPER_ID and user_id not in private_enabled_users:
+            await update.message.reply_text("🚫 لا يمكنك استخدام البوت في الخاص إلا إذا تم تفعيله من المطور.")
+            return
+
+    if text.startswith("-تفعيل بالخاص") and user_id == DEVELOPER_ID:
+        parts = text.split()
+        if len(parts) == 3 and parts[2].isdigit():
+            private_enabled_users.add(int(parts[2]))
+            await update.message.reply_text("✅ تم تفعيل البوت لهذا المستخدم بالخاص.")
+            await context.bot.send_message(int(parts[2]), "✅ تم تفعيل البوت لك بالخاص.")
+        return
+
+    if text.startswith("-تعطيل بالخاص") and user_id == DEVELOPER_ID:
+        parts = text.split()
+        if len(parts) == 3 and parts[2].isdigit():
+            private_enabled_users.discard(int(parts[2]))
+            await update.message.reply_text("🛑 تم تعطيل البوت لهذا المستخدم.")
+            await context.bot.send_message(int(parts[2]), "🛑 تم تعطيل البوت لك بالخاص.")
+        return
+
+    if text == "-المفعلين بالخاص" and user_id == DEVELOPER_ID:
+        if not private_enabled_users:
+            await update.message.reply_text("⚠️ لا يوجد أي مفعل.")
+        else:
+            await update.message.reply_text("\n".join([f"🆔 {u}" for u in private_enabled_users]))
+        return
+
+    if chat.type in ['group', 'supergroup'] and chat_id not in notified_groups:
+        notified_groups.add(chat_id)
+        await context.bot.send_message(DEVELOPER_ID, f"📥 تمت إضافة البوت إلى مجموعة:\n👥 {chat.title}\n🆔 {chat_id}")
+
+    if chat_id not in current_challenge:
+        init_challenge(chat_id)
+    if user_id not in players_scores:
+        players_scores[user_id] = 0
+
+    if text == "-تفعيل" and is_admin:
+        enabled_chats.add(chat_id)
+        await update.message.reply_text("✅ تم تفعيل البوت في هذه المجموعة.")
+        return
+
+    if text == "-تعطيل" and is_admin:
+        enabled_chats.discard(chat_id)
+        await update.message.reply_text("🛑 تم تعطيل البوت في هذه المجموعة.")
+        return
+
+    if text.startswith("-منع") and is_admin:
+        parts = text.split()
+        if len(parts) == 2 and parts[1].isdigit():
+            banned_users.add(int(parts[1]))
+            await update.message.reply_text("🚫 تم منع المستخدم.")
+        return
+
+    if text.startswith("-سماح") and is_admin:
+        parts = text.split()
+        if len(parts) == 2 and parts[1].isdigit():
+            banned_users.discard(int(parts[1]))
+            await update.message.reply_text("✅ تم السماح للمستخدم.")
+        return
+
+    if text.startswith("-ارسال") and is_admin:
+        parts = text.split(maxsplit=1)
+        if len(parts) == 2:
+            new_word = parts[1].strip()
+            if new_word not in WORDS:
+                WORDS.append(new_word)
+                await update.message.reply_text(f"✅ تم إضافة الكلمة: {new_word}")
+            else:
+                await update.message.reply_text("⚠️ الكلمة موجودة بالفعل.")
+        return
+
+    if text == "-التوب" or text == "-top":
+        if not players_scores:
+            await update.message.reply_text("⚠️ لا يوجد لاعبين سجلوا نقاط بعد.")
+            return
+        sorted_scores = sorted(players_scores.items(), key=lambda x: x[1], reverse=True)[:10]
+        msg = "🏆 قائمة أفضل 10 لاعبين:\n\n"
+        for i, (uid, score) in enumerate(sorted_scores, start=1):
+            try:
+                member = await context.bot.get_chat_member(chat_id, uid)
+                name = member.user.first_name
+            except:
+                name = f"User {uid}"
+            msg += f"{i}. {name} — {score} نقطة\n"
+        await update.message.reply_text(msg)
+        return
+
+    if text == "-تصفير التوب" and is_admin:
+        players_scores.clear()
+        await update.message.reply_text("🗑️ تم تصفير جميع النقاط.")
+        return
+
+    if text == "-الاوامر":
+        commands_msg = (
+            "📜 قائمة الأوامر:\n"
+            "-تفعيل : لتفعيل البوت\n"
+            "-تعطيل : لتعطيل البوت\n"
+            "-منع [ID] : منع مستخدم\n"
+            "-سماح [ID] : السماح لمستخدم\n"
+            "-ارسال [كلمة] : إضافة كلمة\n"
+            "-ا : تحدي أرقام\n"
+            "-ك : تحدي كلمات\n"
+            "-س / -سكيب : تخطي التحدي\n"
+            "-التوب : عرض الترتيب\n"
+            "-تصفير التوب : مسح النقاط\n"
+            "-تفعيل بالخاص [ID]\n"
+            "-تعطيل بالخاص [ID]\n"
+            "-المفعلين بالخاص\n"
+            "-غادر : خروج البوت\n"
+        )
+        await update.message.reply_text(commands_msg)
+        return
+
+    if chat.type in ["group", "supergroup"] and chat_id not in enabled_chats:
+        if text.lower() in ["ا", "ك", "س", "سكيب"]:
+            await update.message.reply_text(f"🚫 البوت غير مفعل.\nراسل المطور: {DEVELOPER_USERNAME}")
+        return
+
+    if text == "-غادر" and user_id == DEVELOPER_ID:
+        await update.message.reply_text("👋 وداعًا!")
+        await context.bot.leave_chat(chat_id)
+        return
+
+    if text.lower() == "ا":
+        if current_challenge[chat_id]['active']:
+            await update.message.reply_text("🚫 يوجد تحدي جارٍ.")
+            return
+        digits = [str(random.randint(0, 999)).zfill(3) for _ in range(random.randint(1, 3))]
+        number = "".join(digits)
+        current_challenge[chat_id] = {
+            'active': True, 'type': 'number', 'value': number,
+            'start_time': time.time(), 'answered': False
+        }
+        await update.message.reply_text(" | ".join(digits))
+        return
+
+    if text.lower() == "ك":
+        if current_challenge[chat_id]['active']:
+            await update.message.reply_text("🚫 يوجد تحدي جارٍ.")
+            return
+        available = list(set(WORDS) - used_words)
+        if not available:
+            used_words.clear()
+            available = list(WORDS)
+        word = random.choice(available)
+        used_words.add(word)
+        current_challenge[chat_id] = {
+            'active': True, 'type': 'word', 'value': word,
+            'start_time': time.time(), 'answered': False
+        }
+        await update.message.reply_text(word)
+        return
+
+    if text.lower() in ["س", "سكيب"]:
+        init_challenge(chat_id)
+        await update.message.reply_text("⏩ تم التخطي.")
+        return
+
+    if current_challenge[chat_id]['active'] and not current_challenge[chat_id]['answered']:
+        expected = normalize_text(current_challenge[chat_id]['value'])
+        received = normalize_text(text)
+        if received == expected:
+            current_challenge[chat_id]['answered'] = True
+            duration = round(time.time() - current_challenge[chat_id]['start_time'], 2)
+            players_scores[user_id] = players_scores.get(user_id, 0) + 1
+            await update.message.reply_text(
+                f"✅ صحيح {user.first_name}!\n🏆 نقاطك: {players_scores[user_id]}\n⏱ الزمن: {duration} ثانية"
+            )
+            init_challenge(chat_id)
+        return
+
+async def handle_chat_member_update(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    chat = update.effective_chat
+    member_update = update.chat_member
+    if member_update.old_chat_member.user.id == DEVELOPER_ID:
+        old_status = member_update.old_chat_member.status
+        new_status = member_update.new_chat_member.status
+        if old_status in ["member", "administrator", "creator"] and new_status in ["left", "kicked"]:
+            await context.bot.send_message(chat.id, "👋 المطور غادر، سأغادر أيضاً.")
+            await context.bot.leave_chat(chat.id)
+
+# تحميل البيانات
+load_data()
+periodic_save()
+
+# إبقاء البوت حيًا على Replit
+keep_alive()
+
+print("✅ تم تحميل البيانات.")
+
+app = ApplicationBuilder().token(TOKEN).build()
+app.add_handler(CommandHandler("start", start))
+app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
+app.add_handler(ChatMemberHandler(handle_chat_member_update, chat_member_types=["member"]))
+
+print("✅ البوت يعمل بنجاح...")
+app.run_polling()
